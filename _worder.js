@@ -114,7 +114,7 @@ const Config = {
         
         for (const key of lists) {
             if (env[key]) {
-                const parsed = await Utils整理(env[key]);
+                const parsed = await Utils.整理(env[key]);
                 const targetKey = mappings[key];
                 if (targetKey && this.runtime[targetKey] !== undefined) {
                     this.runtime[targetKey] = parsed;
@@ -279,15 +279,66 @@ const Router = {
     
     // 主路由函数
     async handle(request, env, url) {
-        const path = url.pathname.toLowerCase();
+        let path = url.pathname.toLowerCase();
+        const userID = Config.runtime.userID.toLowerCase();
+        const dynamicUUID = Config.runtime.dynamicUUID ? Config.runtime.dynamicUUID.toLowerCase() : '';
+        
+        // 处理路径中的特殊参数
+        this.processPathParameters(path);
+        
+        // 检查是否为 UUID 前缀路径
+        if (path.startsWith(`/${userID}/`) || (dynamicUUID && path.startsWith(`/${dynamicUUID}/`))) {
+            const subPath = path.substring(path.indexOf('/', 1));
+            const routeKey = this.routes[subPath] || 'handleNotFound';
+            return await this[routeKey](request, env, url);
+        }
+        
+        // 检查是否为 UUID 根路径
+        if (path === `/${userID}` || (dynamicUUID && path === `/${dynamicUUID}`)) {
+            return await this.handleRoot(request, env, url);
+        }
+        
+        // 检查普通路径
         const routeKey = this.routes[path] || 'handleNotFound';
         return await this[routeKey](request, env, url);
     },
     
+    // 处理路径中的特殊参数
+    processPathParameters(path) {
+        if (/\/socks5=/i.test(path)) {
+            Config.runtime.socks5Address = path.split('5=')[1];
+        } else if (/\/socks:\/\//i.test(path) || /\/socks5:\/\//i.test(path) || /\/http:\/\//i.test(path)) {
+            Config.runtime.enableHttp = path.includes('http://');
+            Config.runtime.socks5Address = path.split('://')[1].split('#')[0];
+        }
+        
+        if (/\/proxyip=/i.test(path)) {
+            Config.runtime.proxyIP = path.toLowerCase().split('/proxyip=')[1];
+        } else if (/\/proxyip\./i.test(path)) {
+            Config.runtime.proxyIP = `proxyip.${path.toLowerCase().split("/proxyip.")[1]}`;
+        } else if (/\/pyip=/i.test(path)) {
+            Config.runtime.proxyIP = path.toLowerCase().split('/pyip=')[1];
+        }
+    },
+    
     async handleRoot(request, env, url) {
+        // 发送 Telegram 通知（如果配置了）
+        const UA = request.headers.get('User-Agent') || '';
+        if (Config.runtime.botToken && Config.runtime.chatID) {
+            await Utils.sendMessage(
+                `#获取订阅 ${Config.runtime.fileName}`,
+                request.headers.get('CF-Connecting-IP') || '',
+                `UA: ${UA}</tg-spoiler>\n域名: ${url.hostname}\n<tg-spoiler>入口: ${url.pathname + url.search}</tg-spoiler>`
+            );
+        }
+        
         if (env.URL302) return Response.redirect(env.URL302, 302);
         if (env.URL) return await this.代理URL(env.URL, url);
-        return new Response(await HTMLBuilder.nginx(), {
+        
+        // 生成 token 并返回完整配置页面
+        const fakeUserID = this.getFakeUserID(Config.runtime.userID);
+        const token = await Utils.双重哈希(fakeUserID + UA);
+        return new Response(await HTMLBuilder.configHtml(token, env.PROXYHOST || ''), {
             status: 200,
             headers: { 'Content-Type': 'text/html; charset=UTF-8' }
         });
@@ -376,7 +427,7 @@ const Handlers = {
             timestamp: new Date().toISOString(),
             config: {
                 HOST: hostName,
-                UUID: userID.toLowerCase() || null,
+                UUID: userID ? userID.toLowerCase() : null,
                 SCV: Config.runtime.SCV
             },
             proxyip: {
@@ -444,6 +495,307 @@ const Handlers = {
 
 // ==================== HTML构建器 ====================
 const HTMLBuilder = {
+    // 完整配置页面
+    async configHtml(token, proxyhost = '') {
+        return `
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title id="pageTitle">配置页面</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #f4f7f9;
+            --header-bg: #ffffff;
+            --card-bg: #ffffff;
+            --primary-color: #4a90e2;
+            --primary-hover: #357abd;
+            --secondary-color: #50e3c2;
+            --text-color: #333333;
+            --text-light: #666666;
+            --border-color: #e0e6ed;
+            --shadow-color: rgba(0, 0, 0, 0.08);
+            --font-family: 'Noto Sans SC', sans-serif;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: var(--font-family); background-color: var(--bg-color); color: var(--text-color); line-height: 1.7; }
+        .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+        .header { position: relative; text-align: center; margin-bottom: 32px; padding: 32px; background-color: var(--header-bg); border-radius: 16px; box-shadow: 0 4px 12px var(--shadow-color); }
+        .header h1 { font-size: 2.5rem; font-weight: 700; color: var(--primary-color); margin-bottom: 8px; }
+        .header p { font-size: 1.1rem; color: var(--text-light); }
+        .loading { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 60vh; color: var(--text-light); }
+        .spinner { width: 40px; height: 40px; border: 4px solid rgba(0, 0, 0, 0.1); border-top-color: var(--primary-color); border-radius: 50%; animation: spin 1s linear infinite; margin-bottom: 16px; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .content { display: none; grid-template-columns: 1fr; gap: 32px; }
+        .section { background: var(--card-bg); border-radius: 16px; box-shadow: 0 4px 12px var(--shadow-color); overflow: hidden; }
+        .section-header { padding: 20px 24px; font-size: 1.25rem; font-weight: 700; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; }
+        .section-title { display: flex; align-items: center; gap: 12px; }
+        .advanced-settings-btn { background: var(--primary-color); color: white; border: none; border-radius: 8px; padding: 8px 16px; font-size: 0.9rem; font-weight: 500; cursor: pointer; transition: all 0.3s ease; white-space: nowrap; }
+        .advanced-settings-btn:hover { background: var(--primary-hover); transform: translateY(-2px); }
+        .section-content { padding: 24px; }
+        .subscription-grid { display: flex; flex-direction: column; gap: 16px; }
+        .subscription-card { background: #fcfdff; border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; transition: all 0.3s ease; }
+        .subscription-card:hover { transform: translateY(-2px); box-shadow: 0 8px 16px var(--shadow-color); }
+        .subscription-card h4 { color: var(--primary-color); margin-bottom: 12px; font-size: 1.1rem; font-weight: 700; }
+        .subscription-link { background: #f4f7f9; border: 1px solid #e0e6ed; border-radius: 8px; padding: 12px; font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace; font-size: 0.9rem; margin-bottom: 16px; word-break: break-all; cursor: pointer; color: #333; }
+        .button-group { display: flex; gap: 12px; }
+        .show-more-btn { margin-top: 16px; padding: 12px 24px; background: var(--primary-color); color: white; border: none; border-radius: 8px; cursor: pointer; font-size: 1rem; font-weight: 500; transition: all 0.3s ease; }
+        .show-more-btn:hover { background: var(--primary-hover); transform: translateY(-2px); }
+        .additional-subscriptions { display: none; margin-top: 16px; }
+        .additional-subscriptions.show { display: block; }
+        .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0, 0, 0, 0.7); z-index: 10001; justify-content: center; align-items: center; }
+        .modal.show { display: flex; }
+        .modal-content { background: white; border-radius: 16px; width: 90%; max-width: 600px; max-height: 90vh; overflow-y: auto; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3); }
+        .modal-header { padding: 24px 24px 0; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); margin-bottom: 24px; }
+        .modal-header h3 { margin: 0; color: var(--primary-color); font-size: 1.4rem; font-weight: 700; }
+        .modal-close-btn { background: #f0f0f0; border: none; border-radius: 50%; width: 32px; height: 32px; cursor: pointer; font-size: 18px; display: flex; align-items: center; justify-content: center; transition: all 0.3s ease; }
+        .modal-close-btn:hover { background: #e0e0e0; transform: scale(1.1); }
+        .modal-body { padding: 0 24px 24px; }
+        .setting-item { margin-bottom: 20px; }
+        .setting-label { display: flex; align-items: center; cursor: pointer; font-weight: 500; color: var(--text-color); margin-bottom: 8px; position: relative; padding-left: 32px; }
+        .setting-label input[type="checkbox"] { position: absolute; opacity: 0; cursor: pointer; left: 0; }
+        .checkmark { position: absolute; left: 0; top: 50%; transform: translateY(-50%); height: 20px; width: 20px; background-color: #f0f0f0; border: 2px solid var(--border-color); border-radius: 4px; transition: all 0.3s ease; }
+        .setting-label input:checked ~ .checkmark { background-color: var(--primary-color); border-color: var(--primary-color); }
+        .setting-label input:checked ~ .checkmark:after { content: ""; position: absolute; display: block; left: 6px; top: 2px; width: 6px; height: 10px; border: solid white; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+        .setting-input { width: 100%; padding: 12px 16px; border: 2px solid var(--border-color); border-radius: 8px; font-size: 1rem; transition: all 0.3s ease; font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace; }
+        .setting-input:focus { outline: none; border-color: var(--primary-color); box-shadow: 0 0 0 3px rgba(74, 144, 226, 0.1); }
+        .setting-input:disabled { background-color: #f8f9fa; color: #6c757d; cursor: not-allowed; }
+        .modal-footer { padding: 24px; border-top: 1px solid var(--border-color); display: flex; justify-content: flex-end; gap: 12px; }
+        .modal-btn { padding: 12px 24px; border: none; border-radius: 8px; font-size: 1rem; font-weight: 500; cursor: pointer; transition: all 0.3s ease; min-width: 100px; }
+        .modal-btn-primary { background: var(--primary-color); color: white; }
+        .modal-btn-primary:hover { background: var(--primary-hover); transform: translateY(-2px); }
+        .modal-btn-secondary { background: #f8f9fa; color: var(--text-color); border: 1px solid var(--border-color); }
+        .modal-btn-secondary:hover { background: #e9ecef; transform: translateY(-2px); }
+        .config-grid { display: flex; flex-direction: column; gap: 16px; }
+        .footer { text-align: center; padding: 20px; margin-top: 32px; color: var(--text-light); font-size: 0.85rem; border-top: 1px solid var(--border-color); }
+        .btn { padding: 10px 16px; border: none; border-radius: 8px; font-size: 0.9rem; font-weight: 500; cursor: pointer; transition: all 0.3s ease; text-decoration: none; display: inline-flex; align-items: center; gap: 8px; }
+        .btn-primary { background-color: var(--primary-color); color: white; }
+        .btn-primary:hover { background-color: var(--primary-hover); transform: translateY(-2px); }
+        .btn-secondary { background-color: var(--secondary-color); color: white; }
+        .btn-secondary:hover { background-color: #38cba9; transform: translateY(-2px); }
+        .details-section details { border-bottom: 1px solid var(--border-color); }
+        .details-section details:last-child { border-bottom: none; }
+        .details-section summary { padding: 20px 24px; font-size: 1.1rem; font-weight: 500; cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; position: relative; }
+        .summary-content { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+        .summary-title { display: flex; align-items: center; gap: 8px; }
+        .summary-subtitle { font-size: 0.75rem; font-weight: 400; color: var(--text-light); }
+        .summary-actions { display: flex; gap: 8px; align-items: center; margin-right: 20px; }
+        .summary-btn { padding: 6px 12px; border: none; border-radius: 6px; font-size: 0.8rem; font-weight: 500; cursor: pointer; transition: all 0.3s ease; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
+        .summary-btn.enabled { background-color: var(--primary-color); color: white; }
+        .summary-btn.enabled:hover { background-color: var(--primary-hover); transform: translateY(-1px); }
+        .summary-btn.disabled { background: #e0e0e0; color: #9e9e9e; cursor: not-allowed; }
+        .details-section summary::-webkit-details-marker { display: none; }
+        .details-section summary::after { content: '▼'; font-size: 0.8em; transition: transform 0.2s; position: absolute; right: 24px; }
+        .details-section details[open] summary::after { transform: rotate(180deg); }
+        .details-content { padding: 0 24px 24px; background-color: #fcfdff; }
+        .config-card { background: #f8f9fa; border-radius: 8px; padding: 16px; border-left: 4px solid var(--primary-color); }
+        .config-label { font-weight: 500; color: var(--text-light); margin-bottom: 4px; font-size: 0.85rem; }
+        .config-value { font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace; word-break: break-all; font-size: 0.9rem; font-weight: 600; color: var(--text-color); }
+        .link-card { background: #f8f9fa; border-radius: 12px; padding: 20px; margin-bottom: 16px; border-left: 4px solid var(--secondary-color); }
+        .link-card:last-child { margin-bottom: 0; }
+        .link-label { font-weight: 700; color: #2a8a73; margin-bottom: 8px; font-size: 1.1rem; }
+        .link-content { font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace; font-size: 0.9rem; background: #f0f4f8; padding: 12px; border-radius: 8px; word-break: break-all; cursor: pointer; }
+        @media (max-width: 768px) {
+            .container { padding: 16px; }
+            .header { padding: 24px 16px; }
+            .header h1 { font-size: 2rem; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1 id="pageHeader">🚀 简单隧道 配置中心</h1>
+        </div>
+        <div id="loading" class="loading">
+            <div class="spinner"></div>
+            <p>正在加载配置信息...</p>
+        </div>
+        <div id="content" class="content">
+            <div class="section">
+                <div class="section-header">
+                    <div class="section-title">
+                        <span>📋</span>
+                        <span>订阅链接</span>
+                    </div>
+                    <button class="advanced-settings-btn" onclick="openAdvancedSettings()">⚙️ 自定义订阅设置</button>
+                </div>
+                <div class="section-content">
+                    <div class="subscription-grid" id="subscriptionLinks"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="footer"><p id="userAgent"></p></div>
+    <div id="advancedModal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>⚙️ 自定义订阅设置</h3>
+                <button class="modal-close-btn" onclick="closeAdvancedSettings()">×</button>
+            </div>
+            <div class="modal-body">
+                <div class="setting-item">
+                    <label class="setting-label">
+                        <input type="checkbox" id="subEnabled" onchange="updateSettings()">
+                        <span class="checkmark"></span>
+                        🚀 优选订阅生成器
+                    </label>
+                    <input type="text" id="subInput" placeholder="sub.google.com" class="setting-input">
+                </div>
+                <div class="setting-item">
+                    <label class="setting-label">
+                        <input type="checkbox" id="proxyipEnabled" onchange="updateProxySettings('proxyip')">
+                        <span class="checkmark"></span>
+                        🌐 PROXYIP
+                    </label>
+                    <input type="text" id="proxyipInput" placeholder="proxyip.cmliussss.net:443" class="setting-input">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="modal-btn modal-btn-secondary" onclick="closeAdvancedSettings()">返回</button>
+                <button class="modal-btn modal-btn-primary" onclick="saveAdvancedSettings()">保存</button>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/@keeex/qrcodejs-kx@1.0.2/qrcode.min.js"></script>
+    <script>
+        let configData = null;
+        document.addEventListener('DOMContentLoaded', function() { loadConfig(); });
+        async function loadConfig() {
+            try {
+                const response = await fetch(window.location.pathname + '/config.json?token=${token}&t=' + Date.now());
+                if (!response.ok) throw new Error('HTTP error! status: ' + response.status);
+                configData = await response.json();
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('content').style.display = 'grid';
+                renderSubscriptionLinks();
+                document.getElementById('userAgent').textContent = 'User-Agent: ' + configData.UA;
+            } catch (error) {
+                console.error('加载配置失败:', error);
+                document.getElementById('loading').innerHTML = '<p style="color: red;">❌ 加载配置失败，请刷新页面重试</p>';
+            }
+        }
+        function renderSubscriptionLinks() {
+            const container = document.getElementById('subscriptionLinks');
+            const host = configData.config.HOST;
+            const uuid = configData.config.UUID;
+            const subscriptions = [
+                { name: '自适应订阅', suffix: '?sub', primary: true },
+                { name: 'Base64订阅', suffix: '?b64', primary: false }
+            ];
+            container.innerHTML = '';
+            const primarySub = subscriptions.find(sub => sub.primary);
+            const primaryUrl = buildSubscriptionUrl(host, uuid, primarySub.suffix);
+            const primaryCard = document.createElement('div');
+            primaryCard.className = 'subscription-card';
+            primaryCard.innerHTML = '<h4>' + primarySub.name + '</h4>' +
+                '<div class="subscription-link">' + primaryUrl + '</div>' +
+                '<div class="button-group">' +
+                    '<button class="btn btn-primary">📋 复制</button>' +
+                '</div>';
+            primaryCard.querySelector('.subscription-link').addEventListener('click', () => copyText(primaryUrl));
+            primaryCard.querySelector('.btn-primary').addEventListener('click', () => copyText(primaryUrl));
+            container.appendChild(primaryCard);
+        }
+        function buildSubscriptionUrl(host, uuid, suffix) {
+            let baseUrl = 'https://${proxyhost}' + host + '/' + uuid + suffix;
+            const settings = getAdvancedSettings();
+            const params = [];
+            if (settings.subEnabled && settings.subValue) {
+                if (suffix === '?sub') {
+                    baseUrl = 'https://${proxyhost}' + host + '/' + uuid + '?sub=' + encodeURIComponent(settings.subValue);
+                } else {
+                    params.push('sub=' + encodeURIComponent(settings.subValue));
+                }
+            }
+            if (settings.proxyipEnabled && settings.proxyipValue) {
+                params.push('proxyip=' + encodeURIComponent(settings.proxyipValue));
+            }
+            if (params.length > 0) {
+                const separator = baseUrl.includes('?') ? '&' : '?';
+                return baseUrl + separator + params.join('&');
+            }
+            return baseUrl;
+        }
+        function copyText(text) {
+            navigator.clipboard.writeText(text).then(() => {
+                showToast('✅ 已复制到剪贴板');
+            }).catch(err => {
+                console.error('复制失败:', err);
+                showToast('❌ 复制失败');
+            });
+        }
+        function showToast(message, duration = 3000) {
+            const toast = document.createElement('div');
+            toast.style.cssText = 'position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: rgba(0, 0, 0, 0.7); color: white; padding: 12px 24px; border-radius: 8px; z-index: 10000; font-weight: 500; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);';
+            toast.textContent = message;
+            document.body.appendChild(toast);
+            setTimeout(() => { toast.remove(); }, duration);
+        }
+        function openAdvancedSettings() {
+            document.getElementById('advancedModal').classList.add('show');
+            loadAdvancedSettings();
+        }
+        function closeAdvancedSettings() {
+            document.getElementById('advancedModal').classList.remove('show');
+        }
+        function loadAdvancedSettings() {
+            const settings = getAdvancedSettings();
+            document.getElementById('subEnabled').checked = settings.subEnabled;
+            document.getElementById('subInput').value = settings.subValue;
+            document.getElementById('subInput').disabled = !settings.subEnabled;
+            document.getElementById('proxyipEnabled').checked = settings.proxyipEnabled;
+            document.getElementById('proxyipInput').value = settings.proxyipValue;
+            document.getElementById('proxyipInput').disabled = !settings.proxyipEnabled;
+        }
+        function getAdvancedSettings() {
+            const settings = localStorage.getItem('advancedSubscriptionSettings');
+            if (settings) return JSON.parse(settings);
+            return {
+                subEnabled: false,
+                subValue: '',
+                proxyipEnabled: false,
+                proxyipValue: ''
+            };
+        }
+        function saveAdvancedSettings() {
+            const settings = {
+                subEnabled: document.getElementById('subEnabled').checked,
+                subValue: document.getElementById('subInput').value,
+                proxyipEnabled: document.getElementById('proxyipEnabled').checked,
+                proxyipValue: document.getElementById('proxyipInput').value
+            };
+            localStorage.setItem('advancedSubscriptionSettings', JSON.stringify(settings));
+            closeAdvancedSettings();
+            renderSubscriptionLinks();
+            showToast('🎉 设置已保存！请重新复制上方更新后的订阅链接', 5000);
+        }
+        function updateSettings() {
+            const enabled = document.getElementById('subEnabled').checked;
+            document.getElementById('subInput').disabled = !enabled;
+        }
+        function updateProxySettings(type) {
+            const enabled = document.getElementById(type + 'Enabled').checked;
+            if (enabled) {
+                const proxyTypes = ['proxyip'];
+                proxyTypes.forEach(proxyType => {
+                    if (proxyType !== type) {
+                        document.getElementById(proxyType + 'Enabled').checked = false;
+                        document.getElementById(proxyType + 'Input').disabled = true;
+                    }
+                });
+            }
+            document.getElementById(type + 'Input').disabled = !enabled;
+        }
+    </script>
+</body>
+</html>`;
+    },
+    
     // Nginx默认页面
     async nginx() {
         return `
@@ -565,10 +917,10 @@ export default {
             await Config.loadLists(env);
             
             // 设置代理相关
-            Config.runtime.proxyIP = Config.runtime.proxyIPs[Math.floor(Math.random() * Config.runtime.proxyIPs.length)];
-            Config.runtime.socks5Address = Config.runtime.socks5s[Math.floor(Math.random() * Config.runtime.socks5s.length)];
-            Config.runtime.enableHttp = env.HTTP ? true : Config.runtime.socks5Address.toLowerCase().includes('http://');
-            Config.runtime.socks5Address = Config.runtime.socks5Address.split('//')[1] || Config.runtime.socks5Address;
+            Config.runtime.proxyIP = Config.runtime.proxyIPs.length > 0 ? Config.runtime.proxyIPs[Math.floor(Math.random() * Config.runtime.proxyIPs.length)] : '';
+            Config.runtime.socks5Address = Config.runtime.socks5s.length > 0 ? Config.runtime.socks5s[Math.floor(Math.random() * Config.runtime.socks5s.length)] : '';
+            Config.runtime.enableHttp = env.HTTP ? true : (Config.runtime.socks5Address ? Config.runtime.socks5Address.toLowerCase().includes('http://') : false);
+            Config.runtime.socks5Address = Config.runtime.socks5Address ? Config.runtime.socks5Address.split('//')[1] || Config.runtime.socks5Address : '';
             Config.runtime.requestProxyIP = env.RPROXYIP || !Config.runtime.proxyIP ? 'true' : 'false';
             
             // 处理SOCKS5解析
